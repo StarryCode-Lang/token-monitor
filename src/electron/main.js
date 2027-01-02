@@ -543,6 +543,7 @@ let mainWindow = null;
 let dashboardWindow = null;
 let dashboardWindowReady = false;
 let pendingDashboardWindowBounds = null;
+let dashboardMaximize = null;
 let previewZoomFactor = null;
 let settingsPath = null;
 let settings = null;
@@ -776,7 +777,10 @@ function setCodexManagedAccountEnabled(...args) { return codexAccountService().s
 
 const { registerDashboardRecapIpc } = require('./dashboard/recapExportIpc.mts');
 const { registerDashboardRecapVideoIpc } = require('./dashboard/recapVideoExport.mts');
+const { createDashboardMaximize } = require('./dashboard/windowsMaximize.mts');
 let recapVideoExporter = null;
+const { dashboardWindowControlOptions, syncDashboardWindowControls } = require('./dashboard/windowControls.mts');
+const { keepInactiveAppearance } = require('./dashboard/inactiveAppearance');
 const { normalizeRecapYear, recapSeasonYear } = require('./dashboard/recapInvite.mts');
 const { createWidgetInvites, registerWidgetInviteIpc } = require('./widgetInvites.mts');
 const { registerProviderAccountIpc } = require('./limits/providerAccountIpc.mts');
@@ -1864,6 +1868,7 @@ function intendedWindowBounds(bounds) {
 function applyZoomFactor(target = mainWindow, zoomFactor = settings.zoomFactor) {
   if (!target || target.isDestroyed()) return;
   target.webContents.setZoomFactor(clampZoom(zoomFactor));
+  if (target === dashboardWindow) syncDashboardWindowControls(target, clampZoom(zoomFactor));
 }
 
 function setZoomFactor(value) {
@@ -2470,7 +2475,8 @@ function nativeMaterialOptions(source = (typeof settingsWithOnboardingPreview ==
     reducedTransparency: nativeTheme.prefersReducedTransparency === true,
     highContrast: nativeTheme.shouldUseHighContrastColors === true,
     dark: !isLightHex(palette?.bg),
-    radius: !dashboard && floatingBubbleState.collapsed ? 17 : 14
+    radius: !dashboard && floatingBubbleState.collapsed ? 17 : 14,
+    systemButtons: dashboard
   };
 }
 
@@ -2823,6 +2829,29 @@ function getDefaultTrayIcon() {
   if (!defaultTrayIcon) defaultTrayIcon = buildTrayIcon();
   return defaultTrayIcon;
 }
+
+function watchWindowsTrayScale() {
+  let scaleFactor = screen.getPrimaryDisplay().scaleFactor;
+  function refresh() {
+    const next = screen.getPrimaryDisplay().scaleFactor;
+    if (next === scaleFactor) return;
+    scaleFactor = next;
+    defaultTrayIcon = null;
+    // Reuse the original renderer bitmap, even if the widget is asleep.
+    for (const [id, icon] of Object.entries(providerTrayIcons)) {
+      const source = trayIconSources.get(icon);
+      if (!source) continue;
+      const sized = prepareTrayIconForPlatform(source.image, { scaleFactor });
+      trayIconSources.set(sized, source);
+      providerTrayIcons[id] = sized;
+    }
+    updateTrayDisplay({ wakeRenderer: false });
+  }
+  for (const event of ['display-added', 'display-removed', 'display-metrics-changed']) {
+    screen.on(event, refresh);
+  }
+}
+
 let embeddedHub = null;
 let embeddedHubError = null;
 let embeddedHubUnsub = null;
@@ -7443,7 +7472,7 @@ function showDashboardWindow(win, bounds) {
 
 function persistDashboardWindowBounds(win) {
   if (!dashboardWindowReady || win !== dashboardWindow) return;
-  const bounds = normalWindowBounds(win) || pendingDashboardWindowBounds;
+  const bounds = dashboardNormalBounds(win) || pendingDashboardWindowBounds;
   if (!bounds) return;
   pendingDashboardWindowBounds = null;
   if (!canPositionWindow()) {
@@ -7451,6 +7480,10 @@ function persistDashboardWindowBounds(win) {
     bounds.y = settings.dashboardWindowBounds?.y;
   }
   persistWindowBounds(keepIntendedSize(bounds, restoredDashboardBounds()), 'dashboardWindowBounds');
+}
+
+function dashboardNormalBounds(win) {
+  return dashboardMaximize ? dashboardMaximize.normalBounds() : normalWindowBounds(win);
 }
 
 function restoredDashboardBounds() {
@@ -7491,7 +7524,7 @@ function createDashboardWindow({ playRecap = false } = {}) {
     ...bounds,
     minWidth: Math.min(bounds.width, DASHBOARD_WINDOW_LIMITS.minWidth),
     minHeight: Math.min(bounds.height, DASHBOARD_WINDOW_LIMITS.minHeight),
-    frame: false,
+    ...dashboardWindowControlOptions(clampZoom(previewZoomFactor ?? settings.zoomFactor)),
     transparent: true,
     show: false,
     backgroundColor: '#00000000',
@@ -7508,12 +7541,18 @@ function createDashboardWindow({ playRecap = false } = {}) {
   const win = new BrowserWindow(windowOptions);
   dashboardWindow = win;
   dashboardWindowReady = false;
+  dashboardMaximize = process.platform === 'win32' ? createDashboardMaximize(win, {
+    screen,
+    intendedBounds: (bounds) => keepIntendedSize(bounds, restoredDashboardBounds()),
+    onChange: (maximized) => win.webContents.send('dashboard:maximized', maximized)
+  }) : null;
   win.webContents.once('did-finish-load', () => applyZoomFactor(win, previewZoomFactor ?? settings.zoomFactor));
   win.webContents.on('before-input-event', (event, input) => handleZoomShortcut(event, input, win));
   updateDesktopLiveRate();
   applyWindowsChrome(win, { round: true });
   suppressLinuxSystemContextMenu(win);
   applyDashboardWindowBehavior(win);
+  keepInactiveAppearance(win);
   syncDashboardWindowsBackdrop(win);
   attachNativeMaterialVisibility(win, () => nativeMaterialOptions(settings, true));
   syncNativeMaterialVisibility(win, nativeMaterialOptions(settings, true));
@@ -7539,7 +7578,7 @@ function createDashboardWindow({ playRecap = false } = {}) {
   let boundsTimer;
   const scheduleBoundsSave = () => {
     if (!dashboardWindowReady || win !== dashboardWindow) return;
-    const bounds = normalWindowBounds(win);
+    const bounds = dashboardNormalBounds(win);
     if (!bounds) return;
     pendingDashboardWindowBounds = bounds;
     clearTimeout(boundsTimer);
@@ -7575,6 +7614,7 @@ function createDashboardWindow({ playRecap = false } = {}) {
       if (!mainWindow || mainWindow.isDestroyed()) releaseRendererSnapshots();
       dashboardLiveRatesSent = null;
       pendingDashboardWindowBounds = null;
+      dashboardMaximize = null;
       updateDesktopLiveRate();
     }
     quitIfOnlyAuxiliaryWindowsRemain();
@@ -7761,6 +7801,7 @@ app.whenReady().then(() => {
     return;
   }
   ensureSettingsLoaded();
+  if (process.platform === 'win32') watchWindowsTrayScale();
   const onboardingDecision = shouldShowFirstLaunchOnboarding({
     settings,
     savedSettings: onboardingReadContext.savedSettings,
@@ -7822,6 +7863,7 @@ app.whenReady().then(() => {
   });
   applyMacActivationPolicy();
   onboardingDeferredInitialReveal = onboardingDecision.show;
+  widgetInvites.deferForStartupOnboarding(onboardingDecision);
   suppressInitialMainWindowReveal = onboardingDecision.show;
   startMainWindow();
   suppressInitialMainWindowReveal = false;
@@ -8375,7 +8417,7 @@ app.whenReady().then(() => {
       const zoomFactor = clampZoom(patch.zoomFactor);
       previewZoomFactor = zoomFactor;
       for (const target of [mainWindow, dashboardWindow]) {
-        if (target && !target.isDestroyed()) target.webContents.setZoomFactor(zoomFactor);
+        applyZoomFactor(target, zoomFactor);
       }
     }
     if (patch && patch.edgeDockCustomScale !== undefined && edgeDockController?.isRunning()) {
@@ -8509,19 +8551,13 @@ app.whenReady().then(() => {
       if (process.platform === 'darwin' && previous?.dataUrl === dataUrl && previous.template === template) continue;
       const img = nativeImage.createFromDataURL(dataUrl);
       if (img.isEmpty()) continue;
-      // Resize by height only; aspect ratio is preserved, so wide bar-style
-      // icons keep their width while square provider icons stay square.
-      // Windows targets its own small-icon metric (16px x the display scale
-      // factor) rather than the macOS menubar height, so a single high-quality
-      // downscale of the 44px-tall renderer source stays crisp in the
-      // notification area instead of the old fixed 20px-for-all blur, and its
-      // square cell gets the bitmap trimmed to the pixels the renderer drew.
       const sized = prepareTrayIconForPlatform(img, {
         platform: process.platform,
         scaleFactor: screen.getPrimaryDisplay().scaleFactor
       });
       if (template) sized.setTemplateImage(true);
       if (process.platform === 'darwin') trayIconSources.set(sized, { dataUrl, template });
+      if (process.platform === 'win32') trayIconSources.set(sized, { image: img });
       providerTrayIcons[id] = sized;
     }
     // A badge change can overtake the async rasterization. Both the source
@@ -9101,7 +9137,10 @@ app.whenReady().then(() => {
           mainWindow.focus();
         }
       },
-      onWindowClosed: quitIfOnlyAuxiliaryWindowsRemain
+      onWindowClosed: () => {
+        widgetInvites.onboardingClosed();
+        quitIfOnlyAuxiliaryWindowsRemain();
+      }
     });
     return onboardingController;
   }
@@ -9156,6 +9195,7 @@ app.whenReady().then(() => {
     dashboardWindowReady = true;
     dashboardLiveRatesSent = null;
     showDashboardWindow(win, bounds);
+    if (dashboardMaximize) event.sender.send('dashboard:maximized', dashboardMaximize.isMaximized());
     if (win.pendingSystemMetric && systemMonitor) {
       win.webContents.send('system:focus',win.pendingSystemMetric);
       win.pendingSystemMetric = null;
@@ -9165,6 +9205,12 @@ app.whenReady().then(() => {
     if (event.sender === dashboardWindow?.webContents && event.senderFrame === event.sender.mainFrame) openSettingsFromTray();
   });
   ipcMain.on('dashboard:minimize', (event) => { BrowserWindow.fromWebContents(event.sender)?.minimize(); });
+  ipcMain.on('dashboard:toggleMaximized', (event) => {
+    const win = dashboardWindow;
+    if (!dashboardMaximize || !win || win.isDestroyed()
+      || event.sender !== win.webContents || event.senderFrame !== event.sender.mainFrame) return;
+    dashboardMaximize.toggle();
+  });
   ipcMain.on('dashboard:close', (event) => { BrowserWindow.fromWebContents(event.sender)?.close(); });
   app.on('activate', () => {
     if (screenUiSuspended) return;
