@@ -1261,36 +1261,6 @@ span.settings-note.settings-item-desc {
 .maintenance-header {
   min-height: 14px;
 }
-.maintenance-version-grid {
-  display: grid;
-  min-width: 0;
-  gap: 6px;
-  padding: 2px 0;
-}
-.maintenance-version-item {
-  display: flex;
-  min-width: 0;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
-  color: var(--muted);
-  font-size: 0.625rem;
-  line-height: 1.35;
-}
-.maintenance-version-item strong {
-  min-width: 0;
-  color: var(--text);
-  font-size: 0.6875rem;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-  line-height: inherit;
-  overflow-wrap: anywhere;
-  text-align: right;
-}
-.maintenance-version-item small {
-  color: inherit;
-  font-size: 0.5625rem;
-}
 .maintenance-actions {
   margin-top: 8px !important;
 }
@@ -11309,8 +11279,8 @@ html.native-liquid-glass .view-switcher-menu-item { border-radius: 9px; }
 .shell.leaderboard-mode .title-controls > #periodTabs,
 .shell.leaderboard-mode :is(.live-token-rate, .live-token-rate-card),
 .leaderboard-scope-tabs { display: none; }
-.leaderboard-scope-tabs { --period-count: 4; }
-.shell.leaderboard-mode:not(.leaderboard-subpage) .title-controls { flex-basis: 176px; max-width: calc(100% - 44px); }
+.leaderboard-scope-tabs { --period-count: 5; }
+.shell.leaderboard-mode:not(.leaderboard-subpage) .title-controls { flex-basis: 208px; max-width: calc(100% - 44px); }
 .shell.leaderboard-mode:not(.leaderboard-subpage) .title-controls > .leaderboard-scope-tabs { display: grid; }
 .subscription-scope-tabs { display: none; }
 .shell.subscriptions-mode:not(.plugin-page-mode) .title-controls > .subscription-scope-tabs { display: grid; }

@@ -28,8 +28,9 @@
   const DAY_FIGURES = ['trends.activeDays', 'trends.currentStreak', 'trends.longestStreak', 'trends.peakDay'];
   /** What a period is called: in the App, and in the Dashboard with its tabs beside it. @type {Record<string, [string, string]>} */
   const PERIOD_NAMES = {
-    day: ['trayComposer.period.today', 'dashboard.period.today'], week: ['periodRange.week', 'dashboard.period.week'],
-    month: ['periodRange.month', 'dashboard.period.month'], all: ['leaderboard.allTime', 'dashboard.period.allTime']
+    day: ['trayComposer.period.today', 'dashboard.period.today'], yesterday: ['periodRange.yesterday', 'dashboard.period.yesterday'],
+    week: ['periodRange.week', 'dashboard.period.week'], month: ['periodRange.month', 'dashboard.period.month'],
+    all: ['leaderboard.allTime', 'dashboard.period.allTime']
   };
   const DAILY_DAYS = 30;
   /** This many names have a colour of their own in the daily chart, the rest share one. */
@@ -141,12 +142,13 @@
     return span;
   }
 
-  /** Ranks are kept once a day, too few to draw today or this week. @param {string} period */
-  const hasRankTrend = (period) => period === 'month' || period === 'all';
+  /** Ranks are kept once a day, too few to draw today. @param {string} period */
+  const hasRankTrend = (period) => period === 'week' || period === 'month' || period === 'all';
 
   /** @param {any} detail @param {string} sort @param {string} period */
   function rankTrend(detail, sort, period) {
-    return hasRankTrend(period) && detail ? detail.trend[sort][period] : [];
+    // A service that is not updated yet has no week.
+    return hasRankTrend(period) && detail?.trend[sort][period] || [];
   }
 
   /** @param {unknown} saved */

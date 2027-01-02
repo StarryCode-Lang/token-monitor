@@ -2,7 +2,7 @@
 // never spread an account row into a response.
 import githubProfileUrl from '../../src/shared/githubProfileUrl.js';
 import { HttpError } from './http.js';
-import { BOARD_FORMAT, MONTH_MIX, PAGE, PART_SIZE, PERIODS, REPLAY_DAYS, SORTS, rankSlot, trendColumn } from './boards.js';
+import { BOARD_FORMAT, MONTH_MIX, PAGE, PART_SIZE, PERIODS, RANKINGS, REPLAY_DAYS, SORTS, TREND_PERIODS, periodStart, rankSlot, trendColumn } from './boards.js';
 import { priceQuery } from './prices.js';
 import { parseRows } from './upload.js';
 import { addDays, addSummaries, allTimeTypes, boardHighlights, byTokens, localDay, mergeRows, streaks, summarize, typesOf, weekStart } from './usage.js';
@@ -153,14 +153,16 @@ function identity(account, now) {
 // Older accounts get the compact list fields on their next update.
 const boardSummary = {
   day: "coalesce(json_extract(recent, '$.board.day'), json_extract(recent, '$.day')) AS mix",
-  week: "coalesce(json_extract(recent, '$.board.week'), json_extract(recent, '$.week')) AS mix",
+  yesterday: `CASE WHEN yday_key = date(?2 + utc_offset * 60 - 86400, 'unixepoch') THEN json_extract(recent, '$.board.yesterday')
+    ELSE coalesce(json_extract(recent, '$.board.day'), json_extract(recent, '$.day')) END AS mix`,
+  week: "coalesce(json_extract(recent, '$.board.week'), json_extract(recent, '$.week')) AS mix, trend",
   month: `coalesce(json_extract(recent, strftime('$.board."%Y-%m"', ?2 + utc_offset * 60, 'unixepoch')), ${MONTH_MIX}) AS mix, trend`,
   all: "coalesce(json_extract(recent, '$.board.all'), json_extract(recent, '$.all'), by_month) AS mix, trend"
 };
 
 function accountFields(period, now, clock = '?2') {
-  const fields = `${PERSON}, ${boardSummary[period].replaceAll('?2', clock)}`;
-  return { fields, params: period === 'month' ? [Math.floor(now / 1000)] : [] };
+  const fields = `${PERSON}, utc_offset, ${boardSummary[period].replaceAll('?2', clock)}`;
+  return { fields, params: fields.includes(clock) ? [Math.floor(now / 1000)] : [] };
 }
 
 function accountsQuery(db, ids, period, now, replay = false) {
@@ -175,13 +177,13 @@ function publicRow(account, row, period, column, now) {
     period === 'all' && !summary.c ? addSummaries(Object.values(summary)) : summary || summarize([]));
   return {
     ...identity(account, now), ...row, tools, model,
-    ...(column ? { trend: trendOf(account.trend, column, row.rank) } : {})
+    ...(column ? { trend: trendOf(account.trend, column, row.rank, periodStart(period, localDay(now, account.utc_offset))) } : {})
   };
 }
 
 // List sparklines only need the last 14 ranks. Profiles keep the dated series.
 // Start at the newest end so a short line doesn't split the entire history.
-function trendOf(text, column, rank, today, limit = today ? Infinity : 14) {
+function trendOf(text, column, rank, since, today, limit = today ? Infinity : 14) {
   const points = [];
   if (rank) points.push(today ? [today, rank] : rank);
   for (let end = text.length; end > 0 && points.length < limit;) {
@@ -189,6 +191,7 @@ function trendOf(text, column, rank, today, limit = today ? Infinity : 14) {
     const entry = text.slice(separator + 1, end);
     // Read just the requested rank after the YYYY-MM-DD field.
     if (entry.indexOf(',') === 10) {
+      if (entry.slice(0, 10) < since) break;
       let start = 11;
       for (let i = 1; start && i < column; i++) start = entry.indexOf(',', start) + 1;
       const next = entry.indexOf(',', start);
@@ -292,11 +295,14 @@ export async function getPeople(url, db, now) {
   const rows = ranked.filter(row => byId.has(row.id)).map(row => {
     const account = byId.get(row.id);
     if (!replay) return publicRow(account, row, period, column, now);
-    const totals = new Map(JSON.parse(account.replay_snapshots).map(([date, monthT, monthC, allT, allC]) =>
-      [date, period === 'month' ? [monthT, dollars(monthC)] : [allT, dollars(allC)]]));
+    const totals = new Map(JSON.parse(account.replay_snapshots).map(([date, monthT, monthC, allT, allC, weekT, weekC]) => {
+      const [t, c] = { week: [weekT, weekC], month: [monthT, monthC], all: [allT, allC] }[period];
+      // Older closes have no amounts for the week.
+      return [date, t === undefined ? [null, null] : [t, dollars(c)]];
+    }));
     totals.set(day, [row.tokens, row.cost]);
-    const history = trendOf(account.trend, column, row.rank, day, REPLAY_DAYS)
-      .filter(([date]) => date >= start && (period !== 'month' || date.slice(0, 7) === day.slice(0, 7)))
+    const history = trendOf(account.trend, column, row.rank, periodStart(period, day), day, REPLAY_DAYS)
+      .filter(([date]) => date >= start)
       .map(([date, rank]) => [date, rank, ...(totals.get(date) ?? [null, null])]);
     return { ...identity(account, now), history };
   });
@@ -344,7 +350,7 @@ export async function getPerson(id, db, now) {
     db.prepare(`SELECT ${PERSON}, utc_offset, by_month, trend, all_time, created_at ${BY_ID}`).bind(id),
     db.prepare(`SELECT source, month, data FROM usage WHERE account_id = (SELECT id ${BY_ID})`).bind(id),
     publicationQuery(db), prices.statement,
-    ...SORTS.flatMap(sort => PERIODS.map(period => peopleQuery(db, period, sort, [id])))
+    ...RANKINGS.map(([sort, period]) => peopleQuery(db, period, sort, [id]))
   ]);
   if (!account || account.by_month === '{}') throw new HttpError(404, 'not_found');
   checkPublication(publication);
@@ -366,7 +372,8 @@ export async function getPerson(id, db, now) {
   const since = addDays(today, -HEATMAP_DAYS);
   const short = (rows) => byTokens(rows).map(([name, [tokens, cost]]) => [name, tokens, fine(cost)]);
   const monday = weekStart(today);
-  const inPeriod = { day: date => date === today, week: date => date >= monday && date < addDays(monday, 7), month: date => date.slice(0, 7) === today.slice(0, 7) };
+  const lastDay = addDays(today, -1);
+  const inPeriod = { day: date => date === today, yesterday: date => date === lastDay, week: date => date >= monday && date < addDays(monday, 7), month: date => date.slice(0, 7) === today.slice(0, 7) };
   return {
     ...identity(account, now), today, joined: localDay(account.created_at, account.utc_offset).slice(0, 7), periods,
     ...usageOf(all, allTimeTypes(all, rows, JSON.parse(account.all_time))),
@@ -378,6 +385,7 @@ export async function getPerson(id, db, now) {
     activeDays: days.length, streak: streaks(days.map(([date]) => date), today), peak,
     // [date, tokens, cost, messages, tools, models, types], with tools and models as [name, tokens, cost]
     days: days.filter(([date]) => date > since).map(([date, { t, c, m }]) => [date, t[0], fine(t[1]), t[7], short(c), short(m), summaryTypes(t)]),
-    trend: bySort(sort => ['month', 'all'].map(period => [period, trendOf(account.trend, trendColumn(sort, period), periods[sort][period]?.rank, localDay(now, 0))]))
+    trend: bySort(sort => TREND_PERIODS.map(period => [period,
+      trendOf(account.trend, trendColumn(sort, period), periods[sort][period]?.rank, periodStart(period, today), localDay(now, 0))]))
   };
 }
